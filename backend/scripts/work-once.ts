@@ -8,6 +8,7 @@ import { lit, marked, sql } from '../src/store/sql-cli.js';
 import { nextAssignment } from '../src/jobs/dispatch.js';
 import { Evidence, Lease, judge } from '../src/jobs/complete.js';
 import { Rule, checkEvidence } from '../src/jobs/acceptance.js';
+import { breakdownVerdict } from '../src/jobs/breakdown.js';
 
 const F = '\u001f';
 /** takes a whole select that yields one row of 'a~b~c', so every caller states its FROM */
@@ -54,6 +55,27 @@ for (const r of liveRows) {
     acquiredAt: iso(acquiredAt!), expiresAt: iso(expiresAt!),
     attempts: Number(attempts ?? 0), maxAttempts: Number(maxAttempts ?? 3),
   };
+  // docs/57: a breakdown completes on its children, not on evidence filed under the objective
+  const parentRepo = (rows(`select coalesce(repo, '') from task where id = ${lit(lease.taskId)}`)[0] ?? '') || null;
+  const children = rows(`select string_agg(id || '${F}' || state, '~') from task where parent_task = ${lit(lease.taskId)}`)
+    .map((c) => { const [id, state] = parts(c); return { id: id!, state: state! }; });
+  const bd = breakdownVerdict({ id: lease.taskId, repo: parentRepo }, children);
+  if (bd.action === 'complete') {
+    sql(`update task set state = 'done', completed_at = now(), evidence_ref = ${lit(`children:${bd.children.length}`)} where id = ${lit(lease.taskId)}`);
+    sql(`update seat_lease set released_at = now() where task_id = ${lit(lease.taskId)} and released_at is null`);
+    completed += 1;
+    console.log(`work: ${lease.taskId} complete as a breakdown (${bd.children.length} children settled)`);
+    continue;
+  }
+  if (bd.action === 'children_open') {
+    // waiting is not failing: release the lease without spending an attempt, and look again later
+    sql(`update task set next_action_at = now() + interval '5 minutes' where id = ${lit(lease.taskId)}`);
+    sql(`update seat_lease set released_at = now() where task_id = ${lit(lease.taskId)} and released_at is null`);
+    held += 1;
+    console.log(`work: ${lease.taskId} waiting on ${bd.open} of ${bd.total} children`);
+    continue;
+  }
+
   const evidence: Evidence[] = rows(
     `select string_agg(objective || '${F}' || kind || '${F}' || computed_at::text || '${F}' || coalesce(run_by, '') || '${F}' || coalesce(source, ''), '~' order by computed_at desc)
        from evidence where objective = ${lit(lease.objectiveId)} and task_id = ${lit(lease.taskId)}`,
